@@ -68,6 +68,7 @@ int main(int argc, char** argv) {
         for (auto& fr : frames) { max_pts = std::max(max_pts, fr.size()); sum_pts += fr.size(); }
 
         auto pl = make_pipeline(backend, p, max_pts);
+        for (auto& fr : frames) pl->register_input(fr.data(), fr.size());
         FrameOutput out;
         for (int i = 0; i < warmup; ++i) {
             const auto& fr = frames[i % frames.size()];

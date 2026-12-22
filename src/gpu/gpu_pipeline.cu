@@ -166,9 +166,15 @@ public:
         cudaFree(d_occ_count_);
         for (auto& e : ev_) cudaEventDestroy(e);
         cudaStreamDestroy(stream_);
+        for (auto& p : registered_) cudaHostUnregister(const_cast<Point*>(p));
     }
 
     std::string name() const override { return "gpu"; }
+
+    void register_input(const Point* pts, size_t n) override {
+        CUDA_CHECK(cudaHostRegister(const_cast<Point*>(pts),n* sizeof(Point), cudaHostRegisterDefault));
+        registered_.push_back(const_cast<Point*>(pts));
+    }
 
     void process(const Point* pts, size_t n, FrameOutput& out, StageTimes* t) override {
         if (n > cap_) throw std::runtime_error("frame larger than max_points");
@@ -307,6 +313,7 @@ private:
     uint8_t* d_ground_mask_ = nullptr;
     int* d_occ_count_ = nullptr;
     uint8_t* d_occ_ = nullptr;
+    std::vector<Point*> registered_;
 };
 
 }  // namespace

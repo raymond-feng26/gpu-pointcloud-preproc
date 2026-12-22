@@ -10,6 +10,8 @@ namespace pcp {
 // Common interface so the benchmark and checker treat every backend the same.
 class Pipeline {
 public:
+    // Optional: called once per input buffer before timing starts.
+    virtual void register_input(const Point*, size_t) {}
     virtual ~Pipeline() = default;
     virtual std::string name() const = 0;
     // Process one frame held in host memory. Fills `out` and, if given, `times`.
