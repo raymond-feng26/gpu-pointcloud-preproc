@@ -8,6 +8,7 @@
 #include <string>
 
 #include <cuda_runtime.h>
+#include <cuda/std/limits>
 #include <thrust/copy.h>
 #include <thrust/device_ptr.h>
 #include <thrust/execution_policy.h>
@@ -16,6 +17,9 @@
 #include <thrust/iterator/transform_iterator.h>
 #include <thrust/sort.h>
 #include <thrust/transform.h>
+#include <cuda/atomic>
+#include <thrust/fill.h>
+#include <limits>
 
 #include "pcp/pipeline.hpp"
 #include "pcp/types.hpp"
@@ -69,6 +73,61 @@ struct COM{
     }
 };
 
+struct Cell_Calc{
+    GridSpec g;
+    __host__ __device__ int operator()(const Point& p) const{
+        return grid_index(p.x, p.y, g.origin_x, g.origin_y, 1.f/g.cell, g.nx, g.ny);
+    }
+};
+
+__global__ void cell_min_z_kernel(const Point* voxels, const int* cell_idx,
+                                  float* cell_min_z, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;  
+    if (i >= n) return;                           
+    if (cell_idx[i] == -1) return;
+    cuda::atomic_ref<float, cuda::thread_scope_device> ref(cell_min_z[cell_idx[i]]);
+    ref.fetch_min(voxels[i].z, cuda::memory_order_relaxed);
+}
+
+__global__ void ground_mask_kernel(const Point* voxels, const int* cell_idx,
+                                   const float* cell_min_z, uint8_t* mask, int n,
+                                   float max_ground_z, float height_thresh) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x; 
+    if (i >= n) return; 
+    if(cell_idx[i] == -1){
+        mask[i]=0;
+        return;
+    }
+    if(((voxels[i].z-cell_min_z[cell_idx[i]])< height_thresh) && (cell_min_z[cell_idx[i]] < max_ground_z)){
+        mask[i]=1;
+    }
+    else{
+        mask[i]=0;
+    }
+}
+
+__global__ void occ_count_kernel(const Point* voxels, const uint8_t* mask,
+                                 int* count, int n, GridSpec g) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;  
+    if (i >= n) return;                              
+    int idx=Cell_Calc{g}(voxels[i]);
+    if(idx==-1) return;
+    if(mask[i] == 1) return;
+    cuda::atomic_ref<int, cuda::thread_scope_device> ref(count[idx]);
+    ref.fetch_add(1, cuda::memory_order_relaxed);
+}
+
+__global__ void occ_threshold_kernel(const int* count, uint8_t* occ,
+                                     int n_cells, int min_points) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x; 
+    if (i >= n_cells) return;  
+    if(count[i]>=min_points){
+        occ[i]=1;
+    }
+    else{
+        occ[i]=0;
+    }
+}
 
 class GpuPipeline : public Pipeline {
 public:
@@ -86,6 +145,11 @@ public:
         CUDA_CHECK(cudaMalloc(&d_reduced_keys_ , cap_ * sizeof(uint64_t)));
         CUDA_CHECK(cudaMalloc(&d_reduced_vpoint_ , cap_ * sizeof(reduced_voxel_point)));
         CUDA_CHECK(cudaMalloc(&d_com_, cap_ * sizeof(Point)));
+        CUDA_CHECK(cudaMalloc(&d_cell_idx_, cap_ * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_cell_min_z_, make_grid(p_, p_.ground_cell_size).nx * make_grid(p_, p_.ground_cell_size).ny * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_ground_mask_, cap_* sizeof(uint8_t)));
+        CUDA_CHECK(cudaMalloc(&d_occ_, make_grid(p_, p_.occ_cell_size).nx * make_grid(p_, p_.occ_cell_size).ny * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMalloc(&d_occ_count_, make_grid(p_, p_.occ_cell_size).nx * make_grid(p_, p_.occ_cell_size).ny * sizeof(int)));
     }
 
     ~GpuPipeline() override {
@@ -95,6 +159,11 @@ public:
         cudaFree(d_reduced_keys_);
         cudaFree(d_reduced_vpoint_);
         cudaFree(d_com_);
+        cudaFree(d_cell_idx_);
+        cudaFree(d_cell_min_z_);
+        cudaFree(d_ground_mask_);
+        cudaFree(d_occ_);
+        cudaFree(d_occ_count_);
         for (auto& e : ev_) cudaEventDestroy(e);
         cudaStreamDestroy(stream_);
     }
@@ -156,17 +225,47 @@ public:
 
         // ---- Stage 3: ground removal --------------------------------------
         CUDA_CHECK(cudaEventRecord(ev_[3], stream_));
-        // TODO: per-cell min z over the voxels, then the ground mask.
+        GridSpec g = make_grid(p_, p_.ground_cell_size);
 
+        // TODO: per-cell min z over the voxels, then the ground mask.
+        thrust::transform(
+            policy,
+            thrust::device_pointer_cast(d_com_), thrust::device_pointer_cast(d_com_) + n_voxels,
+            thrust::device_pointer_cast(d_cell_idx_),
+            Cell_Calc{g}
+        );
+
+        thrust::fill(policy,thrust::device_pointer_cast(d_cell_min_z_),thrust::device_pointer_cast(d_cell_min_z_)+g.nx*g.ny, std::numeric_limits<float>::infinity());
+        const int bs = 256; 
+        cell_min_z_kernel<<<(n_voxels + bs - 1) / bs, bs, 0, stream_>>>(
+            d_com_, d_cell_idx_, d_cell_min_z_, int(n_voxels));
+        
+
+        ground_mask_kernel<<<(n_voxels + bs - 1) / bs, bs, 0, stream_>>>(
+            d_com_, d_cell_idx_, d_cell_min_z_,d_ground_mask_ , int(n_voxels), p_.max_ground_z, p_.ground_height_thresh);
         // ---- Stage 4: occupancy grid --------------------------------------
         CUDA_CHECK(cudaEventRecord(ev_[4], stream_));
+        GridSpec og = make_grid(p_, p_.occ_cell_size);
+        CUDA_CHECK(cudaMemsetAsync(d_occ_count_, 0, og.nx*og.ny * sizeof(int), stream_));
+        occ_count_kernel<<<(n_voxels + bs - 1) / bs, bs, 0, stream_>>>(
+            d_com_, d_ground_mask_, d_occ_count_, int(n_voxels), og);
+        occ_threshold_kernel<<<(og.nx*og.ny + bs - 1) / bs, bs, 0, stream_>>>(
+            d_occ_count_, d_occ_, og.nx*og.ny, p_.occ_min_points);
         // TODO: count non-ground voxels per cell, threshold to 0/1.
 
         // ---- D2H ----------------------------------------------------------
         CUDA_CHECK(cudaEventRecord(ev_[5], stream_));
         out.voxels.resize(n_voxels);
+        out.ground_mask.resize(n_voxels);
+        out.occupancy.resize(og.nx*og.ny);
+        out.occ_grid = og;
+        CUDA_CHECK(cudaMemcpyAsync(out.ground_mask.data(), d_ground_mask_ , n_voxels * sizeof(uint8_t), cudaMemcpyDeviceToHost,
+                                   stream_));
         CUDA_CHECK(cudaMemcpyAsync(out.voxels.data(), d_com_ , n_voxels * sizeof(Point), cudaMemcpyDeviceToHost,
                                    stream_));
+        CUDA_CHECK(cudaMemcpyAsync(out.occupancy.data(), d_occ_ , og.nx*og.ny * sizeof(uint8_t), cudaMemcpyDeviceToHost,
+                                   stream_));
+
         // TODO: copy voxels, ground mask and occupancy back into `out`.
         // (The voxels and mask are copied back only so check_backends can
         // verify them. On a robot you would copy just the occupancy grid.)
@@ -199,6 +298,11 @@ private:
     uint64_t* d_reduced_keys_ = nullptr;
     reduced_voxel_point* d_reduced_vpoint_ = nullptr;
     Point* d_com_ = nullptr;
+    int* d_cell_idx_ = nullptr;
+    float* d_cell_min_z_ = nullptr;
+    uint8_t* d_ground_mask_ = nullptr;
+    int* d_occ_count_ = nullptr;
+    uint8_t* d_occ_ = nullptr;
 };
 
 }  // namespace
