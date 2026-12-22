@@ -1,9 +1,10 @@
 # gpu-pointcloud-preproc
 
 A LiDAR point cloud preprocessing pipeline in CUDA C++. It turns a raw scan
-into a 2D occupancy grid in **0.29 ms per 123k-point frame** on an RTX 4090,
-**36x faster** than single-threaded C++ and PCL baselines, with every frame
-checked against a CPU reference.
+into a 2D occupancy grid. On real KITTI scans of about 122k points it takes
+**0.28 ms per frame** on an RTX 4090, **36x faster** than the faster of two
+single-threaded baselines (plain C++ and PCL), and its output is checked
+against a CPU reference.
 
 ## Pipeline
 
@@ -23,9 +24,23 @@ Three backends share one interface (`include/pcp/pipeline.hpp`):
 ## Results
 
 Test machine: RTX 4090, Xeon Platinum 8358P, CUDA 12.8, Ubuntu 24.04.
-Synthetic LiDAR frames, median time per frame.
+Times are medians per frame.
+
+### Real data: KITTI
+
+Ten frames from drive `2011_09_26_drive_0001`, about 122k points each. Each
+number is the average of two runs of 500 frames.
+
+| Backend | Median (ms) | p95 (ms) | GPU speedup |
+|---|---|---|---|
+| CPU | 13.19 | 13.59 | 47x |
+| PCL | 10.23 | 10.54 | 36x |
+| GPU | **0.281** | 0.294 | |
 
 ### Scaling with point count
+
+Synthetic frames from `gen_synthetic`, which casts rays from a simulated 32- to
+128-beam sensor, so the point count can be varied.
 
 | Points per frame | CPU (ms) | PCL (ms) | GPU (ms) | Speedup vs. faster baseline |
 |---|---|---|---|---|
@@ -34,13 +49,13 @@ Synthetic LiDAR frames, median time per frame.
 | 246k | 16.97 | 17.89 | 0.377 | 45x |
 | 492k | 25.70 | 30.94 | 0.586 | 44x |
 
-I expected small frames to favor the CPU, because the copy to the GPU would
-cancel out the speedup. That did not happen in this range: the GPU is already
-15x faster at 31k points.
+One might expect small frames to favor the CPU, because the copy to the GPU
+would cancel out the speedup. That did not happen in this range: the GPU is
+already 15x faster at 31k points.
 
 ### Optimization
 
-The first correct version took 0.61 ms per 123k-point frame. Profiling it with
+The first correct version took 0.61 ms per 123k-point synthetic frame. Profiling it with
 Nsight Systems showed that GPU kernels ran for only about 12% of the frame. The
 rest was data transfer, memory allocation, and synchronization, so that is what
 I optimized.
@@ -70,13 +85,26 @@ Overall latency dropped by 56%, and p95 latency dropped from 0.70 ms to 0.28 ms.
 ### Correctness
 
 `pcp_check` runs two backends on the same frames and compares every voxel,
-ground label, and grid cell. CPU and GPU agree on all 10 synthetic test frames:
-no mismatched voxels, labels, or cells, and a largest centroid difference of
-about 2e-6 m, which comes from summing in `float` instead of `double`.
+ground label, and grid cell.
+
+| CPU vs. GPU | Voxels unmatched | Ground labels different | Grid cells different |
+|---|---|---|---|
+| KITTI, 10 frames, 564k voxels | 0 | 1 | 0 |
+| Synthetic, 10 frames, 441k voxels | 0 | 0 | 0 |
+
+The largest centroid difference is about 2e-6 m, which comes from summing in
+`float` on the GPU and `double` on the CPU. A difference that small can still
+flip a label when a voxel sits right at a threshold.
+
+Real data also exposed a flaw in the checker itself. KITTI coordinates are
+rounded to 1 mm, so points often lie exactly on a voxel face, and rounding could
+move a centroid just across it. The checker identified voxels by their centroid,
+so it paired the wrong ones. It now pairs voxels by position first.
 
 ### Limitations
 
-- Results so far are on synthetic frames, not recorded sensor data.
+- The KITTI results cover ten frames from one drive. The scaling and optimization
+  studies use synthetic frames.
 - Both baselines are single-threaded. A multithreaded CPU version would narrow
   the gap.
 - The RTX 4090 is a desktop GPU. An embedded GPU such as a Jetson would be
@@ -109,6 +137,15 @@ cmake --build build -j
 scripts/scaling.sh                                        # full scaling study
 ```
 
+To run on real data, download a few KITTI LiDAR frames (about 2 MB each, without
+the camera images):
+
+```bash
+pip install remotezip
+python3 scripts/fetch_kitti.py --out data/kitti --frames 10
+./build/pcp_check --data data/kitti --a cpu --b gpu
+```
+
 `--data` accepts any directory of KITTI velodyne `.bin` files. Parameters such
 as voxel size and region of interest are in `configs/kitti.cfg` and can be
 passed with `--params`.
@@ -118,3 +155,10 @@ passed with `--params`.
 GPU point cloud preprocessing is an established technique. See Autoware's
 [`autoware_cuda_pointcloud_preprocessor`](https://autowarefoundation.github.io/autoware_universe/main/sensing/autoware_cuda_pointcloud_preprocessor)
 and NVIDIA's [cuPCL](https://github.com/NVIDIA-AI-IOT/cuPCL).
+
+## Data
+
+KITTI raw data: A. Geiger, P. Lenz, C. Stiller, R. Urtasun, "Vision meets
+Robotics: The KITTI Dataset", IJRR 2013. Licensed under
+[CC BY-NC-SA 3.0](https://creativecommons.org/licenses/by-nc-sa/3.0/). No KITTI
+data is included in this repository.

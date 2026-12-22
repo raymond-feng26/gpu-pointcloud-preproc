@@ -1,7 +1,6 @@
-// CUDA backend. Stage 1 (crop) is implemented as a worked example of the
-// patterns the other stages need: preallocated device buffers, one stream,
-// Thrust on that stream, and per-stage timing with CUDA events.
-// Stages 2-4 are yours: see the TODO blocks and docs/gpu_stages.md.
+// CUDA backend: crop, voxel downsampling, ground removal, occupancy grid.
+// Device buffers are allocated once, all work runs on one stream, and each stage
+// is timed with CUDA events.
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -159,9 +158,6 @@ public:
         // the per-frame time and hide what the kernels actually cost.
         CUDA_CHECK(cudaMalloc(&d_in_, cap_ * sizeof(Point)));
         CUDA_CHECK(cudaMalloc(&d_cropped_, cap_ * sizeof(Point)));
-        // TODO(stage 2+): allocate the buffers your stages need here, e.g.
-        //   uint64_t* d_keys_;  Point* d_voxels_;  float* d_cell_min_z_; ...
-        // and free them in the destructor.
         CUDA_CHECK(cudaMalloc(&d_keys_ , cap_ * sizeof(uint64_t)));
         CUDA_CHECK(cudaMalloc(&d_reduced_keys_ , cap_ * sizeof(uint64_t)));
         CUDA_CHECK(cudaMalloc(&d_reduced_vpoint_ , cap_ * sizeof(reduced_voxel_point)));

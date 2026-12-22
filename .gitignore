@@ -3,3 +3,4 @@ data/
 results/
 *.nsys-rep
 *.ncu-rep
+.cache/
