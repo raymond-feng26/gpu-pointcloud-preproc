@@ -2,8 +2,10 @@
 // patterns the other stages need: preallocated device buffers, one stream,
 // Thrust on that stream, and per-stage timing with CUDA events.
 // Stages 2-4 are yours: see the TODO blocks and docs/gpu_stages.md.
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -129,6 +131,25 @@ __global__ void occ_threshold_kernel(const int* count, uint8_t* occ,
     }
 }
 
+struct FrameArena {
+    using value_type = char;   
+    char* base = nullptr;     
+    size_t size = 0;           
+    size_t used = 0;          
+
+    char* allocate(std::ptrdiff_t n) {
+        size_t alignment=256;
+        size_t aligned = (used + alignment - 1) & ~(alignment - 1);
+        if(n<0 || aligned > size || static_cast<size_t>(n) > (size-aligned)){
+            throw std::bad_alloc();
+        }
+        char* ptr= base+aligned;
+        used= aligned+n;
+        return ptr;
+    }
+    void deallocate(char*, size_t) {}   
+};
+
 class GpuPipeline : public Pipeline {
 public:
     GpuPipeline(const Params& p, size_t max_points) : p_(p), cap_(max_points) {
@@ -150,7 +171,9 @@ public:
         CUDA_CHECK(cudaMalloc(&d_ground_mask_, cap_* sizeof(uint8_t)));
         CUDA_CHECK(cudaMalloc(&d_occ_, make_grid(p_, p_.occ_cell_size).nx * make_grid(p_, p_.occ_cell_size).ny * sizeof(uint8_t)));
         CUDA_CHECK(cudaMalloc(&d_occ_count_, make_grid(p_, p_.occ_cell_size).nx * make_grid(p_, p_.occ_cell_size).ny * sizeof(int)));
-    }
+        arena_.size = cap_ * 64;
+        CUDA_CHECK(cudaMalloc(&arena_.base, arena_.size));
+    }   
 
     ~GpuPipeline() override {
         cudaFree(d_in_);
@@ -164,6 +187,7 @@ public:
         cudaFree(d_ground_mask_);
         cudaFree(d_occ_);
         cudaFree(d_occ_count_);
+        cudaFree(arena_.base);
         for (auto& e : ev_) cudaEventDestroy(e);
         cudaStreamDestroy(stream_);
         for (auto& p : registered_) cudaHostUnregister(const_cast<Point*>(p));
@@ -178,12 +202,10 @@ public:
 
     void process(const Point* pts, size_t n, FrameOutput& out, StageTimes* t) override {
         if (n > cap_) throw std::runtime_error("frame larger than max_points");
-        auto policy = thrust::cuda::par.on(stream_);
+        arena_.used = 0;
+        auto policy = thrust::cuda::par(arena_).on(stream_);
 
         // ---- H2D ---------------------------------------------------------
-        // Note: `pts` is pageable host memory, so this copy is synchronous in
-        // practice. Pinned memory (cudaMallocHost) is one of the later
-        // optimizations, and it is what makes overlapping frames possible.
         CUDA_CHECK(cudaEventRecord(ev_[0], stream_));
         CUDA_CHECK(cudaMemcpyAsync(d_in_, pts, n * sizeof(Point), cudaMemcpyHostToDevice,
                                    stream_));
@@ -207,8 +229,6 @@ public:
         );
         
         thrust::sort_by_key(policy, keys_begin, keys_begin+ n_cropped, out_begin);
-        // TODO: d_cropped_[0, n_cropped) -> voxel centroids sorted by voxel_key().
-        // Output must match cpu::voxel_downsample (same order, same centroids).
         auto acc_begin = thrust::make_transform_iterator(out_begin, Point_To_Reduced_Point{});
         auto rkeys_begin = thrust::device_pointer_cast(d_reduced_keys_);
         auto ends = thrust::reduce_by_key(
@@ -233,7 +253,6 @@ public:
         CUDA_CHECK(cudaEventRecord(ev_[3], stream_));
         GridSpec g = make_grid(p_, p_.ground_cell_size);
 
-        // TODO: per-cell min z over the voxels, then the ground mask.
         thrust::transform(
             policy,
             thrust::device_pointer_cast(d_com_), thrust::device_pointer_cast(d_com_) + n_voxels,
@@ -257,7 +276,6 @@ public:
             d_com_, d_ground_mask_, d_occ_count_, int(n_voxels), og);
         occ_threshold_kernel<<<(og.nx*og.ny + bs - 1) / bs, bs, 0, stream_>>>(
             d_occ_count_, d_occ_, og.nx*og.ny, p_.occ_min_points);
-        // TODO: count non-ground voxels per cell, threshold to 0/1.
 
         // ---- D2H ----------------------------------------------------------
         CUDA_CHECK(cudaEventRecord(ev_[5], stream_));
@@ -276,7 +294,6 @@ public:
         CUDA_CHECK(cudaMemcpyAsync(out.occupancy.data(), d_occ_ , og.nx*og.ny * sizeof(uint8_t), cudaMemcpyDeviceToHost,
                                    stream_));
 
-        // TODO: copy voxels, ground mask and occupancy back into `out`.
         // (The voxels and mask are copied back only so check_backends can
         // verify them. On a robot you would copy just the occupancy grid.)
         CUDA_CHECK(cudaEventRecord(ev_[6], stream_));
@@ -314,6 +331,7 @@ private:
     int* d_occ_count_ = nullptr;
     uint8_t* d_occ_ = nullptr;
     std::vector<Point*> registered_;
+    FrameArena arena_; 
 };
 
 }  // namespace
