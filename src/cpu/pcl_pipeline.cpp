@@ -3,6 +3,7 @@
 // direct equivalent of this grid-based ground filter).
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 #include <pcl/filters/crop_box.h>
 #include <pcl/filters/voxel_grid.h>
@@ -27,7 +28,11 @@ public:
         : p_(p), in_(new pcl::PointCloud<pcl::PointXYZI>),
           cropped_(new pcl::PointCloud<pcl::PointXYZI>) {
         crop_.setMin(Eigen::Vector4f(p.roi_min_x, p.roi_min_y, p.roi_min_z, 1.f));
-        crop_.setMax(Eigen::Vector4f(p.roi_max_x, p.roi_max_y, p.roi_max_z, 1.f));
+        // CropBox keeps points that lie exactly on the max faces, in_roi() drops
+        // them. Step the max down by one float so both use the same half-open box.
+        const auto below = [](float v) { return std::nextafter(v, -INFINITY); };
+        crop_.setMax(Eigen::Vector4f(below(p.roi_max_x), below(p.roi_max_y),
+                                     below(p.roi_max_z), 1.f));
         voxel_.setLeafSize(p.voxel_size, p.voxel_size, p.voxel_size);
     }
     std::string name() const override { return "pcl"; }
