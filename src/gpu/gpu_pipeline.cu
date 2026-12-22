@@ -255,14 +255,18 @@ public:
 
         // ---- D2H ----------------------------------------------------------
         CUDA_CHECK(cudaEventRecord(ev_[5], stream_));
-        out.voxels.resize(n_voxels);
-        out.ground_mask.resize(n_voxels);
+        
         out.occupancy.resize(og.nx*og.ny);
         out.occ_grid = og;
-        CUDA_CHECK(cudaMemcpyAsync(out.ground_mask.data(), d_ground_mask_ , n_voxels * sizeof(uint8_t), cudaMemcpyDeviceToHost,
-                                   stream_));
-        CUDA_CHECK(cudaMemcpyAsync(out.voxels.data(), d_com_ , n_voxels * sizeof(Point), cudaMemcpyDeviceToHost,
-                                   stream_));
+        if (p_.copy_debug){
+            out.voxels.resize(n_voxels);
+            out.ground_mask.resize(n_voxels);
+            CUDA_CHECK(cudaMemcpyAsync(out.ground_mask.data(), d_ground_mask_ , n_voxels * sizeof(uint8_t), cudaMemcpyDeviceToHost,
+                                    stream_));
+            CUDA_CHECK(cudaMemcpyAsync(out.voxels.data(), d_com_ , n_voxels * sizeof(Point), cudaMemcpyDeviceToHost,
+                                    stream_));
+        }
+        
         CUDA_CHECK(cudaMemcpyAsync(out.occupancy.data(), d_occ_ , og.nx*og.ny * sizeof(uint8_t), cudaMemcpyDeviceToHost,
                                    stream_));
 

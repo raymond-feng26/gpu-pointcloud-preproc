@@ -15,6 +15,7 @@ static_assert(sizeof(Point) == 16, "Point must be 16 bytes");
 // All tunable parameters of the pipeline. CPU and GPU backends must read the
 // same struct so their outputs are directly comparable.
 struct Params {
+    bool copy_debug = true;
     // Stage 1: region of interest (axis-aligned box, sensor frame, meters)
     float roi_min_x = -40.f, roi_max_x = 40.f;
     float roi_min_y = -20.f, roi_max_y = 20.f;

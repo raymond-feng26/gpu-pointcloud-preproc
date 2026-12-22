@@ -49,7 +49,8 @@ int main(int argc, char** argv) {
     if (data.empty()) { std::fprintf(stderr, "--data is required\n"); return 1; }
 
     try {
-        const Params p = params_path.empty() ? Params{} : load_params(params_path);
+        Params p = params_path.empty() ? Params{} : load_params(params_path);
+        p.copy_debug = false;
         const auto files = list_frames(data);
 
         // Load everything up front so disk I/O is never timed.
